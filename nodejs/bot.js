@@ -26,6 +26,11 @@ function initDb() {
       log('ERROR', 'Could not connect to database', err);
       process.exit(1);
     }
+    // 配置繁忙等待超时为 30 秒，并启用 WAL 模式以处理并发读写
+    db.configure("busyTimeout", 30000);
+    db.run("PRAGMA journal_mode=WAL;", (pragmaErr) => {
+      if (pragmaErr) log('ERROR', 'Failed to set WAL mode', pragmaErr);
+    });
   });
 
   db.serialize(() => {
@@ -55,6 +60,7 @@ function initDb() {
     db.run("INSERT OR IGNORE INTO config (key, value) VALUES ('interval', '30')");
     db.run("INSERT OR IGNORE INTO config (key, value) VALUES ('lang', 'zh')");
     db.run("INSERT OR IGNORE INTO config (key, value) VALUES ('github_token', '')");
+    db.run("INSERT OR IGNORE INTO config (key, value) VALUES ('admin_id', '')");
     
     log('INFO', 'Database initialized successfully.');
     startBot();
@@ -160,7 +166,8 @@ const LANG_MESSAGES = {
     delete_success: "🗑️ 已成功取消对 {} `{}` 的监控。",
     delete_not_found: "❌ 未在监控列表中找到该目标。",
     update_project_notify: "📢 *GitHub 项目更新*:\n用户 `{}` 提交了项目 `{}` 的新更新。",
-    update_user_notify: "📢 *GitHub 用户活动*:\n用户 `{}` 提交了项目 `{}` 的新更新。"
+    update_user_notify: "📢 *GitHub 用户活动*:\n用户 `{}` 提交了项目 `{}` 的新更新。",
+    only_admin: "⚠️ 权限不足。只有管理员 (Admin ID: `{}`) 有权执行此配置指令。"
   },
   en: {
     unauthorized: "⚠️ Unauthorized session. Please add this Chat ID in the deployment script to enable push notifications: `{}`",
@@ -183,7 +190,8 @@ const LANG_MESSAGES = {
     delete_success: "🗑️ Successfully stopped monitoring {} `{}`.",
     delete_not_found: "❌ Target not found in the monitored list.",
     update_project_notify: "📢 *GitHub Project Update*:\nUser `{}` pushed new updates to `{}`.",
-    update_user_notify: "📢 *GitHub User Activity*:\nUser `{}` pushed new updates to `{}`."
+    update_user_notify: "📢 *GitHub User Activity*:\nUser `{}` pushed new updates to `{}`.",
+    only_admin: "⚠️ Permission denied. Only the administrator (Admin ID: `{}`) is authorized to execute this command."
   }
 };
 
@@ -214,6 +222,44 @@ async function checkAuth(bot, msg) {
     return false;
   }
   return true;
+}
+
+// 管理员鉴权助手
+async function checkAdmin(bot, msg) {
+  const chatId = String(msg.chat.id);
+  let adminId = await getConfig('admin_id');
+  if (!adminId) {
+    await setConfig('admin_id', chatId);
+    adminId = chatId;
+    log('INFO', `Automatically configured admin_id as ${chatId}`);
+  }
+
+  if (chatId !== adminId) {
+    const onlyAdminMsg = await getMsg('only_admin');
+    try {
+      await bot.sendMessage(chatId, onlyAdminMsg.replace('{}', adminId), { parse_mode: 'Markdown' });
+    } catch (err) {
+      log('ERROR', `Failed to send only_admin notification to ${chatId}`, err);
+    }
+    return false;
+  }
+  return true;
+}
+
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// 差异化延迟消息推送，防止触发 Telegram API 速率限制
+async function sendMessageRateLimited(bot, chatId, msg) {
+  try {
+    await bot.sendMessage(chatId, msg, { parse_mode: 'Markdown' });
+    if (String(chatId).startsWith('-')) {
+      await delay(1500); // 群组推送间隔 1.5 秒
+    } else {
+      await delay(200);  // 私聊推送间隔 0.2 秒
+    }
+  } catch (err) {
+    log('ERROR', `Failed to send message to ${chatId}`, err.message);
+  }
 }
 
 // 解析 URL
@@ -347,6 +393,7 @@ async function startBot() {
   // /add
   bot.onText(/^\/add(?: (.+))?/, async (msg, match) => {
     if (!(await checkAuth(bot, msg))) return;
+    if (!(await checkAdmin(bot, msg))) return;
     const args = match[1];
     if (!args) {
       bot.sendMessage(msg.chat.id, await getMsg('add_usage'), { parse_mode: 'Markdown' });
@@ -393,6 +440,7 @@ async function startBot() {
   // /config
   bot.onText(/^\/config(?: (.+))?/, async (msg, match) => {
     if (!(await checkAuth(bot, msg))) return;
+    if (!(await checkAdmin(bot, msg))) return;
     const args = match[1];
 
     if (!args) {
@@ -466,6 +514,7 @@ async function startBot() {
   // /user
   bot.onText(/^\/user(?: (.+))?/, async (msg, match) => {
     if (!(await checkAuth(bot, msg))) return;
+    if (!(await checkAdmin(bot, msg))) return;
     const args = match[1];
 
     if (args) {
@@ -500,6 +549,7 @@ async function startBot() {
   // /project
   bot.onText(/^\/project(?: (.+))?/, async (msg, match) => {
     if (!(await checkAuth(bot, msg))) return;
+    if (!(await checkAdmin(bot, msg))) return;
     const args = match[1];
 
     if (args) {
@@ -592,11 +642,7 @@ async function githubPollingLoop(bot) {
                     .replace('{}', identifier);
                   
                   for (const cid of pushIds) {
-                    try {
-                      await bot.sendMessage(cid, msg, { parse_mode: 'Markdown' });
-                    } catch (sendErr) {
-                      log('ERROR', `Failed to send message to ${cid}`, sendErr.message);
-                    }
+                    await sendMessageRateLimited(bot, cid, msg);
                   }
 
                   // 更新状态
@@ -653,11 +699,7 @@ async function githubPollingLoop(bot) {
                       .replace('{}', repoName);
 
                     for (const cid of pushIds) {
-                      try {
-                        await bot.sendMessage(cid, msg, { parse_mode: 'Markdown' });
-                      } catch (sendErr) {
-                        log('ERROR', `Failed to send message to ${cid}`, sendErr.message);
-                      }
+                      await sendMessageRateLimited(bot, cid, msg);
                     }
                   }
 

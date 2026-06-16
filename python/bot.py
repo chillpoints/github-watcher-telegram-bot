@@ -22,8 +22,12 @@ logger = logging.getLogger(__name__)
 DB_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data.db'))
 
 def get_db_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+    except Exception as e:
+        logger.error(f"Failed to set WAL mode: {e}")
     return conn
 
 def init_db():
@@ -55,6 +59,7 @@ def init_db():
     cursor.execute("INSERT OR IGNORE INTO config (key, value) VALUES ('interval', '30')")
     cursor.execute("INSERT OR IGNORE INTO config (key, value) VALUES ('lang', 'zh')")
     cursor.execute("INSERT OR IGNORE INTO config (key, value) VALUES ('github_token', '')")
+    cursor.execute("INSERT OR IGNORE INTO config (key, value) VALUES ('admin_id', '')")
     
     conn.commit()
     conn.close()
@@ -136,7 +141,8 @@ LANG_MESSAGES = {
         'delete_success': "🗑️ 已成功取消对 {} `{}` 的监控。",
         'delete_not_found': "❌ 未在监控列表中找到该目标。",
         'update_project_notify': "📢 *GitHub 项目更新*:\n用户 `{}` 提交了项目 `{}` 的新更新。",
-        'update_user_notify': "📢 *GitHub 用户活动*:\n用户 `{}` 提交了项目 `{}` 的新更新。"
+        'update_user_notify': "📢 *GitHub 用户活动*:\n用户 `{}` 提交了项目 `{}` 的新更新。",
+        'only_admin': "⚠️ 权限不足。只有管理员 (Admin ID: `{}`) 有权执行此配置指令。"
     },
     'en': {
         'unauthorized': "⚠️ Unauthorized session. Please add this Chat ID in the deployment script to enable push notifications: `{}`",
@@ -159,7 +165,8 @@ LANG_MESSAGES = {
         'delete_success': "🗑️ Successfully stopped monitoring {} `{}`.",
         'delete_not_found': "❌ Target not found in the monitored list.",
         'update_project_notify': "📢 *GitHub Project Update*:\nUser `{}` pushed new updates to `{}`.",
-        'update_user_notify': "📢 *GitHub User Activity*:\nUser `{}` pushed new updates to `{}`."
+        'update_user_notify': "📢 *GitHub User Activity*:\nUser `{}` pushed new updates to `{}`.",
+        'only_admin': "⚠️ Permission denied. Only the administrator (Admin ID: `{}`) is authorized to execute this command."
     }
 }
 
@@ -192,6 +199,26 @@ def check_auth(func):
         return func(message, *args, **kwargs)
     return wrapper
 
+# 管理员鉴权装饰器
+def check_admin(func):
+    def wrapper(message, *args, **kwargs):
+        chat_id = str(message.chat.id)
+        admin_id = get_config('admin_id')
+        # 若数据库中没有设置 admin_id，自动以第一个访问敏感指令的授权用户作为管理员
+        if not admin_id:
+            set_config('admin_id', chat_id)
+            admin_id = chat_id
+            logger.info(f"Automatically configured admin_id as {chat_id}")
+            
+        if chat_id != admin_id:
+            try:
+                bot.reply_to(message, get_msg('only_admin').format(admin_id), parse_mode='Markdown')
+            except Exception as e:
+                logger.error(f"Failed to send only_admin notification to {chat_id}: {e}")
+            return
+        return func(message, *args, **kwargs)
+    return wrapper
+
 # 初始化 Bot
 telegram_token = get_config('telegram_token')
 if not telegram_token:
@@ -199,6 +226,17 @@ if not telegram_token:
     sys.exit(1)
 
 bot = telebot.TeleBot(telegram_token)
+
+# 差异化延迟消息推送，防止触发 Telegram API 速率限制
+def send_message_rate_limited(chat_id, msg):
+    try:
+        bot.send_message(chat_id, msg, parse_mode='Markdown')
+        if str(chat_id).startswith('-'):
+            time.sleep(1.5)  # 群组推送间隔 1.5 秒
+        else:
+            time.sleep(0.2)  # 私聊推送间隔 0.2 秒
+    except Exception as send_err:
+        logger.error(f"Error sending msg to {chat_id}: {send_err}")
 
 # 解析 GitHub 链接
 def parse_github_url(url):
@@ -310,6 +348,7 @@ def send_welcome(message):
 
 @bot.message_handler(commands=['add'])
 @check_auth
+@check_admin
 def add_target(message):
     args = telebot.util.extract_arguments(message.text)
     if not args:
@@ -366,6 +405,7 @@ def add_target(message):
 
 @bot.message_handler(commands=['config'])
 @check_auth
+@check_admin
 def show_or_set_config(message):
     args = telebot.util.extract_arguments(message.text)
     if not args:
@@ -431,6 +471,7 @@ def show_or_set_config(message):
 
 @bot.message_handler(commands=['user'])
 @check_auth
+@check_admin
 def manage_user(message):
     args = telebot.util.extract_arguments(message.text)
     conn = get_db_conn()
@@ -466,6 +507,7 @@ def manage_user(message):
 
 @bot.message_handler(commands=['project'])
 @check_auth
+@check_admin
 def manage_project(message):
     args = telebot.util.extract_arguments(message.text)
     conn = get_db_conn()
@@ -554,10 +596,7 @@ def github_polling_worker():
                                         # 触发推送通知
                                         msg = LANG_MESSAGES[lang]['update_project_notify'].format(author, identifier)
                                         for chat_id in push_ids:
-                                            try:
-                                                bot.send_message(chat_id, msg, parse_mode='Markdown')
-                                            except Exception as send_err:
-                                                logger.error(f"Error sending msg to {chat_id}: {send_err}")
+                                            send_message_rate_limited(chat_id, msg)
                                                 
                                         # 更新数据库
                                         new_status = json.dumps({'sha': latest_sha, 'author': author})
@@ -621,10 +660,7 @@ def github_polling_worker():
                                     for repo_name in notifications_to_send:
                                         msg = LANG_MESSAGES[lang]['update_user_notify'].format(identifier, repo_name)
                                         for chat_id in push_ids:
-                                            try:
-                                                bot.send_message(chat_id, msg, parse_mode='Markdown')
-                                            except Exception as send_err:
-                                                logger.error(f"Error sending msg to {chat_id}: {send_err}")
+                                            send_message_rate_limited(chat_id, msg)
                                                 
                                     # 更新数据库
                                     new_status = json.dumps({'repos': current_repos})
