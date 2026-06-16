@@ -1,0 +1,22 @@
+# 数据库
+data.db
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.pyc
+python/venv/
+
+# Node.js 依赖与日志
+nodejs/node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# 规划与进度日志（本地 AI 调试记录）
+task_plan.md
+findings.md
+progress.md
+
+# 系统文件
+.DS_Store
+Thumbs.db
